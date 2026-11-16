@@ -84,6 +84,8 @@ public class FlinkTableSink
     private final int numBucket;
     private final List<String> bucketKeys;
     private final DistributionMode distributionMode;
+    @Nullable private final String statisticsColumns;
+    @Nullable private final String rangeDistributionColumns;
     private final @Nullable DataLakeFormat lakeFormat;
     @Nullable private final String producerId;
 
@@ -104,6 +106,8 @@ public class FlinkTableSink
             int numBucket,
             List<String> bucketKeys,
             DistributionMode distributionMode,
+            @Nullable String statisticsColumns,
+            @Nullable String rangeDistributionColumns,
             @Nullable String producerId) {
         this.tablePath = tablePath;
         this.flussConfig = flussConfig;
@@ -117,6 +121,8 @@ public class FlinkTableSink
         this.numBucket = numBucket;
         this.bucketKeys = bucketKeys;
         this.distributionMode = distributionMode;
+        this.statisticsColumns = statisticsColumns;
+        this.rangeDistributionColumns = rangeDistributionColumns;
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
     }
@@ -230,6 +236,8 @@ public class FlinkTableSink
                                 partitionKeys,
                                 lakeFormat,
                                 distributionMode,
+                                statisticsColumns,
+                                rangeDistributionColumns,
                                 new RowDataSerializationSchema(true, sinkIgnoreDelete));
 
         return new FlinkSink<>(flinkSinkWriterBuilder, tablePath);
@@ -260,6 +268,8 @@ public class FlinkTableSink
                         numBucket,
                         bucketKeys,
                         distributionMode,
+                        statisticsColumns,
+                        rangeDistributionColumns,
                         producerId);
         sink.appliedUpdates = appliedUpdates;
         sink.deleteRow = deleteRow;

@@ -17,6 +17,10 @@
 
 package org.apache.fluss.flink.sink.shuffle;
 
+import org.apache.flink.api.common.typeutils.TypeSerializerSnapshot;
+import org.apache.flink.api.common.typeutils.base.StringSerializer;
+import org.apache.flink.core.memory.DataInputDeserializer;
+import org.apache.flink.core.memory.DataOutputSerializer;
 import org.junit.jupiter.api.Test;
 
 import static org.apache.fluss.flink.sink.shuffle.StatisticsUtil.createDataStatistics;
@@ -30,9 +34,26 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DataStatisticsSerializerTest {
 
     @Test
+    void testPartitionSerializerSnapshot() throws Exception {
+        DataStatisticsSerializer<String> serializer =
+                new DataStatisticsSerializer<>(StringSerializer.INSTANCE);
+        DataStatisticsSerializer.DataStatisticsSerializerSnapshot<String> snapshot =
+                new DataStatisticsSerializer.DataStatisticsSerializerSnapshot<>(serializer);
+        assertThat(snapshot.getNestedSerializers(serializer)).isEmpty();
+        DataOutputSerializer output = new DataOutputSerializer(128);
+        TypeSerializerSnapshot.writeVersionedSnapshot(output, snapshot);
+        TypeSerializerSnapshot<DataStatistics<String>> restored =
+                TypeSerializerSnapshot.readVersionedSnapshot(
+                        new DataInputDeserializer(output.getCopyOfBuffer()),
+                        getClass().getClassLoader());
+        assertThat(restored.restoreSerializer()).isEqualTo(serializer);
+    }
+
+    @Test
     void testSerializeAndDeserialize() {
-        DataStatisticsSerializer serializer = new DataStatisticsSerializer();
-        DataStatistics dataStatistics = createDataStatistics();
+        DataStatisticsSerializer<String> serializer =
+                new DataStatisticsSerializer<>(StringSerializer.INSTANCE);
+        DataStatistics<String> dataStatistics = createDataStatistics();
         assertThat(
                         deserializeDataStatistics(
                                         serializeDataStatistics(dataStatistics, serializer),

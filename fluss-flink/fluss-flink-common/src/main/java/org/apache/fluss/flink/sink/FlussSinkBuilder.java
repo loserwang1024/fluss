@@ -23,6 +23,7 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.sink.writer.FlinkSinkWriter;
@@ -250,6 +251,9 @@ public class FlussSinkBuilder<InputT> {
                             partitionKeys,
                             lakeFormat,
                             distributionMode,
+                            tableInfo.getProperties().get(ConfigOptions.TABLE_STATISTICS_COLUMNS),
+                            configOptions.get(
+                                    FlinkConnectorOptions.SINK_RANGE_DISTRIBUTION_COLUMNS.key()),
                             serializationSchema);
         }
 

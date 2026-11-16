@@ -19,6 +19,7 @@ package org.apache.fluss.flink.sink.shuffle;
 
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 
+import org.apache.flink.api.common.typeutils.base.StringSerializer;
 import org.apache.flink.runtime.executiongraph.ExecutionAttemptID;
 import org.apache.flink.runtime.executiongraph.ExecutionGraphID;
 import org.apache.flink.runtime.jobgraph.JobVertexID;
@@ -45,12 +46,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for {@link DataStatisticsCoordinator}. */
 public class DataStatisticsCoordinatorTest {
-    private static final DataStatisticsSerializer DATA_STATISTICS_SERIALIZER =
-            new DataStatisticsSerializer();
+    private static final DataStatisticsSerializer<String> DATA_STATISTICS_SERIALIZER =
+            new DataStatisticsSerializer<>(StringSerializer.INSTANCE);
 
     @Test
     void testStatisticsEvent() throws Exception {
-        try (DataStatisticsCoordinator coordinator = getDataStatisticsCoordinator()) {
+        try (DataStatisticsCoordinator<String> coordinator = getDataStatisticsCoordinator()) {
             coordinator.start();
             DataStatisticsCoordinator.SubtaskGateways subtaskGateways =
                     coordinator.getSubtaskGateways();
@@ -61,37 +62,35 @@ public class DataStatisticsCoordinatorTest {
                     1,
                     createStatisticsEvent(
                             0,
-                            new DataStatistics(Collections.singletonMap("partition 1", 10000L)),
+                            new DataStatistics<>(Collections.singletonMap("partition 1", 10000L)),
                             DATA_STATISTICS_SERIALIZER));
             coordinator.handleEventFromOperator(
                     1,
                     1,
                     createStatisticsEvent(
                             1,
-                            new DataStatistics(Collections.singletonMap("partition 1", 20000L)),
+                            new DataStatistics<>(Collections.singletonMap("partition 1", 20000L)),
                             DATA_STATISTICS_SERIALIZER));
             waitUntilAllPendingTasksFinished(coordinator);
             assertThat(((MockGateway) subtaskGateways.getSubtaskGateway(0)).events).isEmpty();
             assertThat(((MockGateway) subtaskGateways.getSubtaskGateway(1)).events).isEmpty();
 
-            Map<String, Long> partitionFrequencies = new LinkedHashMap<>();
-            partitionFrequencies.put("partition 1", 10000L);
-            partitionFrequencies.put("partition 2", 20000L);
+            Map<String, Long> keyWeights = new LinkedHashMap<>();
+            keyWeights.put("partition 1", 10000L);
+            keyWeights.put("partition 2", 20000L);
             coordinator.handleEventFromOperator(
                     0,
                     1,
                     createStatisticsEvent(
-                            1,
-                            new DataStatistics(partitionFrequencies),
-                            DATA_STATISTICS_SERIALIZER));
+                            1, new DataStatistics<>(keyWeights), DATA_STATISTICS_SERIALIZER));
 
-            Map<String, Long> expectedPartitionFrequencies = new LinkedHashMap<>();
-            expectedPartitionFrequencies.put("partition 1", 30000L);
-            expectedPartitionFrequencies.put("partition 2", 20000L);
+            Map<String, Long> expectedKeyWeights = new LinkedHashMap<>();
+            expectedKeyWeights.put("partition 1", 30000L);
+            expectedKeyWeights.put("partition 2", 20000L);
             StatisticsEvent expectedStatisticsEvent =
                     createStatisticsEvent(
                             1,
-                            new DataStatistics(expectedPartitionFrequencies),
+                            new DataStatistics<>(expectedKeyWeights),
                             DATA_STATISTICS_SERIALIZER);
 
             waitUntilAllPendingTasksFinished(coordinator);
@@ -120,22 +119,23 @@ public class DataStatisticsCoordinatorTest {
                                 expected.getStatisticsBytes(), DATA_STATISTICS_SERIALIZER));
     }
 
-    private DataStatisticsCoordinator getDataStatisticsCoordinator() throws Exception {
-        DataStatisticsOperatorFactory<RowData> factory =
-                new DataStatisticsOperatorFactory<RowData>(
+    private DataStatisticsCoordinator<String> getDataStatisticsCoordinator() throws Exception {
+        DataStatisticsOperatorFactory<RowData, String> factory =
+                new DataStatisticsOperatorFactory<RowData, String>(
                         DATA1_ROW_TYPE,
-                        Collections.singletonList("b"),
+                        new PartitionShuffleKeyExtractor(
+                                DATA1_ROW_TYPE, Collections.singletonList("b")),
                         new RowDataSerializationSchema(false, false));
         OperatorID operatorID = new OperatorID();
-        DataStatisticsCoordinatorProvider provider =
-                (DataStatisticsCoordinatorProvider)
+        DataStatisticsCoordinatorProvider<String> provider =
+                (DataStatisticsCoordinatorProvider<String>)
                         factory.getCoordinatorProvider(
                                 "test-data-statistic-coordinator", operatorID);
-        return (DataStatisticsCoordinator)
+        return (DataStatisticsCoordinator<String>)
                 provider.getCoordinator(new MockOperatorCoordinatorContext(operatorID, 2));
     }
 
-    private void waitUntilAllPendingTasksFinished(DataStatisticsCoordinator coordinator)
+    private void waitUntilAllPendingTasksFinished(DataStatisticsCoordinator<String> coordinator)
             throws ExecutionException, InterruptedException {
         CompletableFuture<Void> future = new CompletableFuture<>();
         coordinator.runInCoordinatorThread(

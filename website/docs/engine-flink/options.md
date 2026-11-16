@@ -159,7 +159,8 @@ See more details about [ALTER TABLE ... SET](engine-flink/ddl.md#set-properties)
 |-----------------------------------------------------|------------|-------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | sink.ignore-delete                                  | Boolean    | false             | If set to true, the sink will ignore DELETE and UPDATE_BEFORE changelog events.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | sink.bucket-shuffle                                 | Boolean    | true              | Whether to shuffle by bucket id before write to sink. Shuffling the data with the same bucket id to be processed by the same task can improve the efficiency of client processing and reduce resource consumption. For Log Table, bucket shuffle will only take effect when the 'bucket.key' is defined. For Primary Key table, it is enabled by default. This option is deprecated. Please use `sink.distribution-mode` instead, which provides more flexible distribution strategies.|
-| sink.distribution-mode                              | Enum       | AUTO              | Defines the distribution mode for shuffling data to the sink. Available options are `AUTO`, `NONE`, `BUCKET`, `BUCKET_BALANCE`, and `PARTITION_DYNAMIC`. See [Distribution Modes](#distribution-modes) for details about each option. |
+| sink.distribution-mode                              | Enum       | AUTO              | Defines the distribution mode for shuffling data to the sink. Available options are `AUTO`, `NONE`, `BUCKET`, `BUCKET_BALANCE`, `PARTITION_DYNAMIC`, and `RANGE_DYNAMIC`. See [Distribution Modes](#distribution-modes) for details about each option. |
+| sink.range-distribution.columns | String | (None) | Comma-separated ordered columns for `RANGE_DYNAMIC`. Partition columns are always prepended. Defaults to `table.statistics.columns` only in `SPECIFIED` mode; `*` requires an explicit list. With neither option configured, partitioned tables use their partition columns as the range key. Explicit columns need not have statistics enabled. Consider the joint cardinality of all key columns; see [RANGE_DYNAMIC](#range_dynamic). |
 | client.writer.buffer.memory-size                    | MemorySize | 64mb              | The total bytes of memory the writer can use to buffer internal rows.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | client.writer.buffer.page-size                      | MemorySize | 128kb             | Size of every page in memory buffers (`client.writer.buffer.memory-size`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | client.writer.buffer.per-request-memory-size        | MemorySize | 16mb              | The minimum number of bytes that will be allocated by the writer rounded down to the closest multiple of client.writer.buffer.page-size. It must be greater than or equal to client.writer.buffer.page-size. This option allows to allocate memory in batches to have better CPU-cached friendliness due to contiguous segments.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
@@ -215,6 +216,55 @@ Dynamically adjusts shuffle strategy based on partition key traffic patterns. Th
 - Only supported for partitioned Log Tables (not supported for Primary Key tables now)
 - Use this mode when data is highly skewed across partitions or when there are many partitions
 - **Note:** This mode has overhead costs including data statistics collection and additional shuffle operations
+
+#### RANGE_DYNAMIC
+
+Dynamically distributes **Log Table** records by ordered key traffic weights. Supports both partitioned and non-partitioned tables. Primary Key Tables are not supported.
+
+By default, the shuffle key consists of partition columns followed by the explicitly named columns from `table.statistics.columns` (`SPECIFIED` mode). Repeated columns are included only once, keeping the partition prefix first:
+
+| Table | Statistics columns | Effective shuffle key |
+|-------|--------------------|-----------------------|
+| Partitioned by `dt` | `region,device_id` | `(dt, region, device_id)` |
+| Non-partitioned | `region,device_id` | `(region, device_id)` |
+| Partitioned by `dt` | Not configured | `(dt)`, using range distribution |
+| Non-partitioned | Not configured | Error, unless explicit range columns are provided |
+| Either | `*` (`ALL` mode) | Error, unless explicit range columns are provided |
+
+Explicitly set `sink.range-distribution.columns` to override the statistics-column portion of the key. The configured order determines the column priority; partition columns remain the prefix. Explicit columns may be any supported scalar fields, even if `table.statistics.columns` is unset. Empty lists, duplicate explicit columns, unknown columns, and unsupported types are rejected during job planning.
+
+```sql
+-- Default key for a table partitioned by dt: (dt, region, device_id)
+ALTER TABLE events SET (
+    'table.statistics.columns' = 'region,device_id',
+    'sink.distribution-mode' = 'RANGE_DYNAMIC'
+);
+
+-- Explicit key: (dt, device_id), or (device_id) for a non-partitioned table
+ALTER TABLE events SET (
+    'sink.distribution-mode' = 'RANGE_DYNAMIC',
+    'sink.range-distribution.columns' = 'device_id'
+);
+```
+
+For the DataStream API, use `setDistributionMode(DistributionMode.RANGE_DYNAMIC)` and optionally `setOption("sink.range-distribution.columns", "region,device_id")` on `FlussSink.builder()`. Default statistics columns are read from the Fluss table metadata.
+
+When neither explicit range columns nor table statistics columns are configured, partitioned tables use their partition columns as the range key. The same range ordering, weighted splitting, and routing rules apply, and the execution plan shows `RANGE_DYNAMIC`.
+
+**Ordering and distribution:**
+- Keys use ascending lexicographic order with nulls first. Supported fields are BOOLEAN, TINYINT, SMALLINT, INT, BIGINT, FLOAT, DOUBLE, CHAR, STRING, DECIMAL, DATE, TIME, TIMESTAMP, TIMESTAMP_LTZ, BINARY, and BYTES. ARRAY, MAP, and ROW fields are not supported.
+- `table.statistics.columns = '*'` requires `sink.range-distribution.columns`, even for partitioned tables. It does not automatically select all fields as a composite range key.
+- Weights use estimated record bytes when the serialization schema provides them, otherwise record counts. Ordered keys fill downstream subtasks according to these weights. Hot keys and keys crossing a load boundary may be split among several subtasks, including when the shuffle key is also the bucket key.
+- Records are randomly distributed among the subtasks assigned to their key according to these weights. This also applies when the key consists only of partition columns; bucket IDs do not determine the receiving subtask.
+- Statistics are collected and exchanged at checkpoints. Enable checkpointing for adaptive routing. Records whose keys are absent from the current statistics use round-robin routing across all downstream subtasks, regardless of whether other keys have already been learned. This includes cold starts, recovery, and new keys inside or outside the previously observed key range. Once a key appears in a later statistics round, its records use the ordered weighted assignment.
+- Range distribution clusters keys but does not sort records within batches or guarantee record ordering. It does not change the table's physical partition or bucket assignment. Smaller partitions assigned to only one writer receive no additional range clustering within that partition.
+- This mode can improve log filter pruning when the clustered columns have batch statistics enabled. Explicit range columns do not automatically enable `table.statistics.columns`. Multi-column clustering primarily benefits leading columns, and frequent changes in traffic or range boundaries can reduce clustering quality.
+
+:::warning High-cardinality keys
+This implementation collects **exact statistics for every distinct composite key**, with no automatic sampling or cardinality limit. Consider the **joint cardinality** of the partition prefix and all selected columns, not just each column separately. Task and coordinator memory, statistics exchange traffic, and range-planning work grow with this cardinality. High-cardinality columns such as unique IDs or fine-grained timestamps, or combining many columns, can cause substantial overhead or out-of-memory failures. Choose a small set of suitable columns and evaluate cardinality and throughput under the intended checkpoint interval before enabling this mode.
+:::
+
+`PARTITION_DYNAMIC` retains its existing partition-only behavior, even when table statistics are configured. Select `RANGE_DYNAMIC` explicitly to enable the behavior above.
 
 ## Other Options
 

@@ -26,6 +26,7 @@ import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.row.RowWithOp;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
+import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.flink.utils.FlussRowToFlinkRowConverter;
 import org.apache.fluss.metadata.Schema;
@@ -44,6 +45,8 @@ import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.Serializable;
 import java.time.Duration;
@@ -186,9 +189,17 @@ public class FlussSinkITCase extends FlinkTestBase {
         logScanner.close();
     }
 
-    @Test
-    public void testRowDataTableLogSink() throws Exception {
-        createTable(TablePath.of(DEFAULT_DB, logTableName), logTableDescriptor);
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testRowDataTableLogSink(boolean rangeDynamic) throws Exception {
+        TableDescriptor descriptor =
+                rangeDynamic
+                        ? TableDescriptor.builder()
+                                .schema(logSchema)
+                                .property(ConfigOptions.TABLE_STATISTICS_COLUMNS, "address,amount")
+                                .build()
+                        : logTableDescriptor;
+        createTable(TablePath.of(DEFAULT_DB, logTableName), descriptor);
         FlussRowToFlinkRowConverter converter =
                 new FlussRowToFlinkRowConverter(logSchema.getRowType());
 
@@ -214,6 +225,10 @@ public class FlussSinkITCase extends FlinkTestBase {
                         .setBootstrapServers(bootstrapServers)
                         .setDatabase(DEFAULT_DB)
                         .setTable(logTableName)
+                        .setDistributionMode(
+                                rangeDynamic
+                                        ? DistributionMode.RANGE_DYNAMIC
+                                        : DistributionMode.AUTO)
                         .setSerializationSchema(serializationSchema)
                         .build();
 

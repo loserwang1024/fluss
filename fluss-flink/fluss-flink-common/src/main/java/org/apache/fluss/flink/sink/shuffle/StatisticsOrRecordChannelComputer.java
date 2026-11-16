@@ -20,7 +20,6 @@ package org.apache.fluss.flink.sink.shuffle;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.bucketing.BucketingFunction;
-import org.apache.fluss.client.table.getter.PartitionGetter;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.flink.row.RowWithOp;
 import org.apache.fluss.flink.sink.ChannelComputer;
@@ -42,6 +41,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.TreeMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -49,25 +49,24 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
- * {@link ChannelComputer} for {@link StatisticsOrRecord} which will change shuffle based on
- * partition statistic.
+ * {@link ChannelComputer} for {@link StatisticsOrRecord} which will change shuffle based on shuffle
+ * key traffic weights.
  */
 @Internal
-public class StatisticsOrRecordChannelComputer<InputT>
-        implements ChannelComputer<StatisticsOrRecord<InputT>> {
+public class StatisticsOrRecordChannelComputer<InputT, K>
+        implements ChannelComputer<StatisticsOrRecord<InputT, K>> {
     private static final Logger LOG =
             LoggerFactory.getLogger(StatisticsOrRecordChannelComputer.class);
 
     private final @Nullable DataLakeFormat lakeFormat;
     private final RowType flussRowType;
     private final List<String> bucketKeys;
-    private final List<String> partitionKeys;
+    private final ShuffleKeyExtractor<K> keyExtractor;
     private final FlussSerializationSchema<InputT> serializationSchema;
     private final int bucketNum;
 
     private transient int downstreamNumChannels;
     private transient KeyEncoder bucketKeyEncoder;
-    private transient PartitionGetter partitionGetter;
     private transient MapPartitioner delegatePartitioner;
     private transient AtomicLong roundRobinCounter;
     private transient BucketingFunction bucketingFunction;
@@ -76,16 +75,14 @@ public class StatisticsOrRecordChannelComputer<InputT>
     public StatisticsOrRecordChannelComputer(
             RowType flussRowType,
             List<String> bucketKeys,
-            List<String> partitionKeys,
+            ShuffleKeyExtractor<K> keyExtractor,
             int bucketNum,
             @Nullable DataLakeFormat lakeFormat,
             FlussSerializationSchema<InputT> serializationSchema) {
-        checkArgument(
-                partitionKeys != null && !partitionKeys.isEmpty(),
-                "Partition keys cannot be empty.");
+        checkArgument(keyExtractor != null, "Shuffle key extractor cannot be null.");
         this.flussRowType = flussRowType;
         this.bucketKeys = bucketKeys;
-        this.partitionKeys = partitionKeys;
+        this.keyExtractor = keyExtractor;
         this.bucketNum = bucketNum;
         this.lakeFormat = lakeFormat;
         this.serializationSchema = serializationSchema;
@@ -97,7 +94,6 @@ public class StatisticsOrRecordChannelComputer<InputT>
         this.downstreamNumChannels = numChannels;
         this.bucketingFunction = BucketingFunction.of(lakeFormat);
         this.bucketKeyEncoder = KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
-        this.partitionGetter = new PartitionGetter(flussRowType, partitionKeys);
         try {
             this.serializationSchema.open(new SerializerInitContextImpl(flussRowType, false));
         } catch (Exception e) {
@@ -107,7 +103,7 @@ public class StatisticsOrRecordChannelComputer<InputT>
     }
 
     @Override
-    public int channel(StatisticsOrRecord<InputT> wrapper) {
+    public int channel(StatisticsOrRecord<InputT, K> wrapper) {
         if (wrapper == null) {
             throw new FlussRuntimeException("StatisticsOrRecord wrapper must not be null");
         }
@@ -125,8 +121,8 @@ public class StatisticsOrRecordChannelComputer<InputT>
 
                 RowWithOp rowWithOp = serializationSchema.serialize(wrapper.record());
                 InternalRow row = rowWithOp.getRow();
-                String partitionName = partitionGetter.getPartition(row);
-                return delegatePartitioner.select(partitionName, row, downstreamNumChannels);
+                K key = keyExtractor.getKey(row);
+                return delegatePartitioner.select(key, row, downstreamNumChannels);
             }
         } catch (Exception e) {
             throw new FlussRuntimeException(
@@ -137,27 +133,26 @@ public class StatisticsOrRecordChannelComputer<InputT>
         }
     }
 
-    private boolean hasBucketKey() {
-        return bucketKeys != null && !bucketKeys.isEmpty();
+    private boolean useBucketAssignment() {
+        return !keyExtractor.isRange() && bucketKeys != null && !bucketKeys.isEmpty();
     }
 
-    private AtomicLong roundRobinCounter(int numPartitions) {
+    private AtomicLong roundRobinCounter(int numChannels) {
         if (roundRobinCounter == null) {
             // randomize the starting point to avoid synchronization across subtasks
-            this.roundRobinCounter = new AtomicLong(new Random().nextInt(numPartitions));
+            this.roundRobinCounter = new AtomicLong(new Random().nextInt(numChannels));
         }
 
         return roundRobinCounter;
     }
 
-    private MapPartitioner delegatePartitioner(@Nullable DataStatistics statistics) {
+    private MapPartitioner delegatePartitioner(@Nullable DataStatistics<K> statistics) {
         return statistics == null
                 ? new MapPartitioner()
                 : new MapPartitioner(assignment(downstreamNumChannels, statistics.result()));
     }
 
-    Map<String, PartitionAssignment> assignment(
-            int downstreamParallelism, Map<String, Long> statistics) {
+    Map<K, PartitionAssignment> assignment(int downstreamParallelism, Map<K, Long> statistics) {
         statistics.forEach(
                 (key, value) ->
                         checkArgument(
@@ -169,22 +164,31 @@ public class StatisticsOrRecordChannelComputer<InputT>
 
         return buildAssignment(
                 downstreamParallelism,
-                statistics,
+                orderedStatistics(statistics),
                 targetWeightPerSubtask,
-                hasBucketKey(),
+                useBucketAssignment(),
                 bucketNum);
     }
 
-    Map<String, PartitionAssignment> buildAssignment(
+    private Map<K, Long> orderedStatistics(Map<K, Long> statistics) {
+        if (!keyExtractor.isRange()) {
+            return statistics;
+        }
+        Map<K, Long> ordered = new TreeMap<>(keyExtractor.comparator());
+        ordered.putAll(statistics);
+        return ordered;
+    }
+
+    Map<K, PartitionAssignment> buildAssignment(
             int downstreamParallelism,
-            Map<String, Long> dataStatistics,
+            Map<K, Long> dataStatistics,
             long targetWeightPerSubtask,
-            boolean hasBucketKey,
+            boolean useBucketAssignment,
             int bucketNum) {
-        Map<String, PartitionAssignment> assignmentMap = new HashMap<>(dataStatistics.size());
-        Iterator<String> mapKeyIterator = dataStatistics.keySet().iterator();
+        Map<K, PartitionAssignment> assignmentMap = new HashMap<>(dataStatistics.size());
+        Iterator<K> mapKeyIterator = dataStatistics.keySet().iterator();
         int subtaskId = 0;
-        String currentKey = null;
+        K currentKey = null;
         long keyRemainingWeight = 0L;
         long subtaskRemainingWeight = targetWeightPerSubtask;
         List<Integer> assignedSubtasks = new ArrayList<>();
@@ -193,7 +197,7 @@ public class StatisticsOrRecordChannelComputer<InputT>
             // This should never happen because target weight is calculated using ceil function.
             if (subtaskId >= downstreamParallelism) {
                 LOG.error(
-                        "Internal algorithm error: exhausted subtasks with unassigned keys left. number of partitions: {}, "
+                        "Internal algorithm error: exhausted subtasks with unassigned keys left. downstream parallelism: {}, "
                                 + "target weight per subtask: {}, data statistics: {}",
                         downstreamParallelism,
                         targetWeightPerSubtask,
@@ -233,7 +237,7 @@ public class StatisticsOrRecordChannelComputer<InputT>
             if (keyRemainingWeight == 0) {
                 // finishing up the assignment for the current key
                 PartitionAssignment keyAssignment =
-                        hasBucketKey
+                        useBucketAssignment
                                 ? new WeightedBucketIdAssignment(
                                         assignedSubtasks,
                                         subtaskWeights,
@@ -256,30 +260,38 @@ public class StatisticsOrRecordChannelComputer<InputT>
 
     @Override
     public String toString() {
-        return "PARTITION_DYNAMIC";
+        return keyExtractor.isRange() ? "RANGE_DYNAMIC" : "PARTITION_DYNAMIC";
     }
 
     private class MapPartitioner {
 
-        private final Map<String, PartitionAssignment> assignments;
+        private final Map<K, PartitionAssignment> assignments;
 
         public MapPartitioner() {
             this(new HashMap<>());
         }
 
-        public MapPartitioner(Map<String, PartitionAssignment> assignments) {
+        public MapPartitioner(Map<K, PartitionAssignment> assignments) {
             this.assignments = assignments;
         }
 
-        int select(String partitionName, InternalRow row, int numChannels) {
-            PartitionAssignment keyAssignment = assignments.get(partitionName);
+        int select(K key, InternalRow row, int numChannels) {
+            PartitionAssignment keyAssignment = assignments.get(key);
             if (keyAssignment == null) {
+                if (keyExtractor.isRange()) {
+                    // Balance unseen keys until their weights are learned. Routing by old range
+                    // boundaries would concentrate continuously increasing keys on one subtask.
+                    return (int)
+                            Math.floorMod(
+                                    roundRobinCounter(numChannels).getAndIncrement(),
+                                    (long) numChannels);
+                }
                 int defaultSubtaskCount = Math.min(bucketNum, numChannels);
                 LOG.debug(
                         "Encountered new partition: {}.  choose {} subtasks for it.",
-                        partitionName,
+                        key,
                         defaultSubtaskCount);
-                int randomStart = Math.abs(partitionName.hashCode()) % numChannels;
+                int randomStart = Math.abs(key.hashCode()) % numChannels;
                 List<Integer> assignedSubtasks = new ArrayList<>(defaultSubtaskCount);
                 List<Long> subtaskWeights = new ArrayList<>(defaultSubtaskCount);
                 for (int i = 0; i < defaultSubtaskCount; i++) {
@@ -287,7 +299,7 @@ public class StatisticsOrRecordChannelComputer<InputT>
                     subtaskWeights.add(1L);
                 }
                 keyAssignment =
-                        hasBucketKey()
+                        useBucketAssignment()
                                 ? new WeightedBucketIdAssignment(
                                         assignedSubtasks,
                                         subtaskWeights,
@@ -297,7 +309,7 @@ public class StatisticsOrRecordChannelComputer<InputT>
                                         random)
                                 : new WeightedRandomAssignment(
                                         assignedSubtasks, subtaskWeights, random);
-                assignments.put(partitionName, keyAssignment);
+                assignments.put(key, keyAssignment);
             }
 
             return keyAssignment.select(row);

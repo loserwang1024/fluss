@@ -224,6 +224,8 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 tableOptions.get(FlinkConnectorOptions.BUCKET_NUMBER),
                 getBucketKeys(tableOptions),
                 distributionMode,
+                tableOptions.get(toFlinkOption(ConfigOptions.TABLE_STATISTICS_COLUMNS)),
+                tableOptions.get(FlinkConnectorOptions.SINK_RANGE_DISTRIBUTION_COLUMNS),
                 tableOptions.getOptional(FlinkConnectorOptions.SINK_PRODUCER_ID).orElse(null));
     }
 
@@ -264,6 +266,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                                 FlinkConnectorOptions.SINK_IGNORE_DELETE,
                                 FlinkConnectorOptions.SINK_BUCKET_SHUFFLE,
                                 FlinkConnectorOptions.SINK_DISTRIBUTION_MODE,
+                                FlinkConnectorOptions.SINK_RANGE_DISTRIBUTION_COLUMNS,
                                 FlinkConnectorOptions.SINK_PRODUCER_ID,
                                 LookupOptions.MAX_RETRIES,
                                 LookupOptions.CACHE_TYPE,

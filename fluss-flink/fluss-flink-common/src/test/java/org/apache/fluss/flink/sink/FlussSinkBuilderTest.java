@@ -25,10 +25,14 @@ import org.apache.fluss.metadata.TablePath;
 
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.transformations.PartitionTransformation;
 import org.apache.flink.table.types.logical.IntType;
+import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.lang.reflect.Field;
 import java.util.Arrays;
@@ -176,6 +180,79 @@ class FlussSinkBuilderTest {
         builder.setBootstrapServers(this.bootstrapServers);
         bootstrapServers = getFieldValue(builder, "bootstrapServers");
         assertThat(bootstrapServers).isEqualTo(this.bootstrapServers);
+    }
+
+    @Test
+    void testRangeColumnsAreValidatedWhenAddingPreWriteTopology() {
+        StreamExecutionEnvironment environment =
+                StreamExecutionEnvironment.getExecutionEnvironment();
+        DataStream<Order> input = environment.fromElements(new Order());
+        for (String columns : new String[] {null, "", "unknown"}) {
+            FlinkSink.AppendSinkWriterBuilder<Order> writerBuilder =
+                    new FlinkSink.AppendSinkWriterBuilder<>(
+                            TablePath.of(databaseName, tableName),
+                            new Configuration(),
+                            RowType.of(new IntType()),
+                            3,
+                            Collections.emptyList(),
+                            Collections.emptyList(),
+                            null,
+                            DistributionMode.RANGE_DYNAMIC,
+                            null,
+                            columns,
+                            new OrderSerializationSchema());
+            assertThatThrownBy(() -> writerBuilder.addPreWriteTopology(input))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "true,  ,   ,   RANGE_DYNAMIC",
+        "false, ,   ,   ERROR",
+        "true,  *,  ,   ERROR",
+        "false, *,  ,   ERROR",
+        "true,  id, ,   RANGE_DYNAMIC",
+        "false, id, ,   RANGE_DYNAMIC",
+        "true,  ,   id, RANGE_DYNAMIC",
+        "false, ,   id, RANGE_DYNAMIC",
+        "true,  *,  id, RANGE_DYNAMIC",
+        "false, *,  id, RANGE_DYNAMIC",
+        "true,  id, id, RANGE_DYNAMIC",
+        "false, id, id, RANGE_DYNAMIC"
+    })
+    void testRangeDynamicKeySelection(
+            boolean partitioned,
+            String statisticsColumns,
+            String explicitColumns,
+            String strategy) {
+        StreamExecutionEnvironment environment =
+                StreamExecutionEnvironment.getExecutionEnvironment();
+        DataStream<Order> input = environment.fromElements(new Order());
+        FlinkSink.AppendSinkWriterBuilder<Order> writerBuilder =
+                new FlinkSink.AppendSinkWriterBuilder<>(
+                        TablePath.of(databaseName, tableName),
+                        new Configuration(),
+                        RowType.of(new LogicalType[] {new IntType()}, new String[] {"id"}),
+                        3,
+                        Collections.emptyList(),
+                        partitioned ? Collections.singletonList("id") : Collections.emptyList(),
+                        null,
+                        DistributionMode.RANGE_DYNAMIC,
+                        statisticsColumns,
+                        explicitColumns,
+                        new OrderSerializationSchema());
+        if ("ERROR".equals(strategy)) {
+            assertThatThrownBy(() -> writerBuilder.addPreWriteTopology(input))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("RANGE_DYNAMIC requires")
+                    .hasMessageContaining("sink.range-distribution.columns");
+        } else {
+            DataStream<Order> output = writerBuilder.addPreWriteTopology(input);
+            PartitionTransformation<?> partition =
+                    (PartitionTransformation<?>) output.getTransformation().getInputs().get(0);
+            assertThat(partition.getPartitioner()).hasToString(strategy);
+        }
     }
 
     @Test

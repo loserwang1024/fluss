@@ -305,7 +305,25 @@ public class FlinkConnectorOptions {
                                     + "This mode monitors data distribution and adjusts the shuffle behavior to balance the load. "
                                     + "It is only supported for partitioned Log Tables, not for Primary Key tables now. "
                                     + "Use this mode when data is highly skewed across partitions or when there are many partitions. "
-                                    + "Note: This mode has overhead costs including data statistics collection and additional shuffle operations.");
+                                    + "Note: This mode has overhead costs including data statistics collection and additional shuffle operations.\n"
+                                    + "- RANGE_DYNAMIC: Dynamically distributes Log Table records by ordered key traffic weights. "
+                                    + "Uses partition columns followed by table.statistics.columns, or explicit sink.range-distribution.columns. "
+                                    + "Splits hot keys across subtasks. Only supports Log Tables and requires a non-empty key. "
+                                    + "Exact statistics consume memory and network bandwidth proportional to composite key cardinality.");
+
+    public static final ConfigOption<String> SINK_RANGE_DISTRIBUTION_COLUMNS =
+            ConfigOptions.key("sink.range-distribution.columns")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Comma-separated ordered columns used by RANGE_DYNAMIC. "
+                                    + "Partition columns are always prepended and duplicates with the prefix are removed. "
+                                    + "Defaults to table.statistics.columns only in SPECIFIED mode; '*' requires an explicit list. "
+                                    + "With neither option configured, partitioned tables use their partition columns as the range key. "
+                                    + "Explicit columns may be any supported scalar columns, even without table statistics. "
+                                    + "Uses ascending lexicographic order with nulls first. "
+                                    + "Consider the joint cardinality of all key columns: exact statistics can consume substantial "
+                                    + "task and coordinator memory and network bandwidth for high-cardinality keys.");
 
     // --------------------------------------------------------------------------------------------
     // table storage specific options

@@ -37,21 +37,22 @@ import java.util.TreeMap;
  * <p>NOTE: This class is inspired from Iceberg project.
  */
 @Internal
-class AggregatedStatisticsTracker {
+class AggregatedStatisticsTracker<K> {
     private static final Logger LOG = LoggerFactory.getLogger(AggregatedStatisticsTracker.class);
 
     private final String operatorName;
     private final int parallelism;
-    private final TypeSerializer<DataStatistics> statisticsSerializer;
-    private final NavigableMap<Long, Aggregation> aggregationsPerCheckpoint;
+    private final TypeSerializer<DataStatistics<K>> statisticsSerializer;
+    private final NavigableMap<Long, Aggregation<K>> aggregationsPerCheckpoint;
 
     private long completedCheckpointId;
-    private DataStatistics completedStatistics;
+    private DataStatistics<K> completedStatistics;
 
-    AggregatedStatisticsTracker(String operatorName, int parallelism) {
+    AggregatedStatisticsTracker(
+            String operatorName, int parallelism, TypeSerializer<K> keySerializer) {
         this.operatorName = operatorName;
         this.parallelism = parallelism;
-        this.statisticsSerializer = new DataStatisticsSerializer();
+        this.statisticsSerializer = new DataStatisticsSerializer<>(keySerializer);
         this.aggregationsPerCheckpoint = new TreeMap<>();
         this.completedCheckpointId = -1;
     }
@@ -66,7 +67,7 @@ class AggregatedStatisticsTracker {
      * Otherwise, it returns null to indicate that more statistics are expected or the statistic is
      * useless.
      */
-    DataStatistics updateAndCheckCompletion(int subtask, StatisticsEvent event) {
+    DataStatistics<K> updateAndCheckCompletion(int subtask, StatisticsEvent event) {
         long checkpointId = event.getCheckpointId();
         LOG.debug(
                 "Handling statistics event from subtask {} of operator {} for checkpoint {}",
@@ -85,10 +86,10 @@ class AggregatedStatisticsTracker {
             return null;
         }
 
-        Aggregation aggregation =
+        Aggregation<K> aggregation =
                 aggregationsPerCheckpoint.computeIfAbsent(
-                        checkpointId, ignored -> new Aggregation(parallelism));
-        DataStatistics dataStatistics =
+                        checkpointId, ignored -> new Aggregation<>(parallelism));
+        DataStatistics<K> dataStatistics =
                 StatisticsUtil.deserializeDataStatistics(
                         event.getStatisticsBytes(), statisticsSerializer);
         if (!aggregation.merge(subtask, dataStatistics)) {
@@ -110,16 +111,16 @@ class AggregatedStatisticsTracker {
         return null;
     }
 
-    static class Aggregation {
+    static class Aggregation<K> {
         private static final Logger LOG = LoggerFactory.getLogger(Aggregation.class);
         private final int parallelism;
         private final Set<Integer> subtaskSet;
-        private final Map<String, Long> partitionStatistics;
+        private final Map<K, Long> keyWeights;
 
         Aggregation(int parallelism) {
             this.parallelism = parallelism;
             this.subtaskSet = new HashSet<>();
-            this.partitionStatistics = new HashMap<>();
+            this.keyWeights = new HashMap<>();
         }
 
         private boolean isComplete() {
@@ -129,20 +130,19 @@ class AggregatedStatisticsTracker {
         /**
          * @return false if duplicate
          */
-        private boolean merge(int subtask, DataStatistics taskStatistics) {
+        private boolean merge(int subtask, DataStatistics<K> taskStatistics) {
             if (subtaskSet.contains(subtask)) {
                 return false;
             }
 
             subtaskSet.add(subtask);
-            Map<String, Long> result = taskStatistics.result();
-            result.forEach(
-                    (partition, count) -> partitionStatistics.merge(partition, count, Long::sum));
+            Map<K, Long> result = taskStatistics.result();
+            result.forEach((key, weight) -> keyWeights.merge(key, weight, Long::sum));
             return true;
         }
 
-        private DataStatistics completedStatistics() {
-            return new DataStatistics(partitionStatistics);
+        private DataStatistics<K> completedStatistics() {
+            return new DataStatistics<>(keyWeights);
         }
     }
 }

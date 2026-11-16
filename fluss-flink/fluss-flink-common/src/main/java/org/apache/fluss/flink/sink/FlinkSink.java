@@ -18,11 +18,16 @@
 package org.apache.fluss.flink.sink;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.flink.adapter.SinkAdapter;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.shuffle.DataStatisticsOperatorFactory;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
+import org.apache.fluss.flink.sink.shuffle.PartitionShuffleKeyExtractor;
+import org.apache.fluss.flink.sink.shuffle.RangeShuffleKeyExtractor;
+import org.apache.fluss.flink.sink.shuffle.ShuffleKeyExtractor;
 import org.apache.fluss.flink.sink.shuffle.StatisticsOrRecord;
 import org.apache.fluss.flink.sink.shuffle.StatisticsOrRecordChannelComputer;
 import org.apache.fluss.flink.sink.shuffle.StatisticsOrRecordTypeInformation;
@@ -126,6 +131,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
         private final List<String> partitionKeys;
         private final @Nullable DataLakeFormat lakeFormat;
         private final DistributionMode distributionMode;
+        @Nullable private final String statisticsColumns;
+        @Nullable private final String rangeDistributionColumns;
         private final FlussSerializationSchema<InputT> flussSerializationSchema;
 
         public AppendSinkWriterBuilder(
@@ -137,6 +144,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                 List<String> partitionKeys,
                 @Nullable DataLakeFormat lakeFormat,
                 DistributionMode distributionMode,
+                @Nullable String statisticsColumns,
+                @Nullable String rangeDistributionColumns,
                 FlussSerializationSchema<InputT> flussSerializationSchema) {
             this.tablePath = tablePath;
             this.flussConfig = flussConfig;
@@ -146,6 +155,8 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
             this.partitionKeys = partitionKeys;
             this.lakeFormat = lakeFormat;
             this.distributionMode = distributionMode;
+            this.statisticsColumns = statisticsColumns;
+            this.rangeDistributionColumns = rangeDistributionColumns;
             this.flussSerializationSchema = flussSerializationSchema;
         }
 
@@ -186,47 +197,68 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                                 "PARTITION_DYNAMIC is only supported for partitioned tables");
                     }
 
-                    TypeInformation<StatisticsOrRecord<InputT>> statisticsOrRecordTypeInformation =
-                            new StatisticsOrRecordTypeInformation<>(input.getType());
-                    SingleOutputStreamOperator<StatisticsOrRecord<InputT>> shuffleStream =
-                            input.transform(
-                                            "Collect Statistics",
-                                            statisticsOrRecordTypeInformation,
-                                            new DataStatisticsOperatorFactory<>(
-                                                    toFlussRowType(tableRowType),
-                                                    partitionKeys,
-                                                    flussSerializationSchema))
-                                    // Set the parallelism same as input operator to encourage
-                                    // chaining
-                                    .setParallelism(input.getParallelism());
-
-                    return partition(
-                                    shuffleStream,
-                                    new StatisticsOrRecordChannelComputer<>(
-                                            toFlussRowType(tableRowType),
-                                            bucketKeys,
-                                            partitionKeys,
-                                            numBucket,
-                                            lakeFormat,
-                                            flussSerializationSchema),
-                                    input.getParallelism())
-                            .flatMap(
-                                    (FlatMapFunction<StatisticsOrRecord<InputT>, InputT>)
-                                            (statisticsOrRecord, out) -> {
-                                                if (statisticsOrRecord.isRecord()) {
-                                                    out.collect(statisticsOrRecord.record());
-                                                }
-                                            })
-                            .name("Strip Statistics")
-                            .setParallelism(input.getParallelism())
-                            // we remove the slot sharing group here make all operators can be
-                            // co-located in the same TaskManager slot
-                            .returns(input.getType());
+                    return dynamicShuffle(
+                            input,
+                            new PartitionShuffleKeyExtractor(
+                                    toFlussRowType(tableRowType), partitionKeys));
+                case RANGE_DYNAMIC:
+                    Configuration tableOptions = new Configuration();
+                    if (statisticsColumns != null) {
+                        tableOptions.set(ConfigOptions.TABLE_STATISTICS_COLUMNS, statisticsColumns);
+                    }
+                    return dynamicShuffle(
+                            input,
+                            RangeShuffleKeyExtractor.create(
+                                    toFlussRowType(tableRowType),
+                                    partitionKeys,
+                                    new TableConfig(tableOptions).getStatisticsColumns(),
+                                    rangeDistributionColumns));
 
                 default:
                     throw new UnsupportedOperationException(
                             "Unsupported distribution mode: " + distributionMode);
             }
+        }
+
+        private <K> DataStream<InputT> dynamicShuffle(
+                DataStream<InputT> input, ShuffleKeyExtractor<K> keyExtractor) {
+            TypeInformation<StatisticsOrRecord<InputT, K>> statisticsOrRecordTypeInformation =
+                    new StatisticsOrRecordTypeInformation<>(
+                            input.getType(), keyExtractor.createSerializer());
+            SingleOutputStreamOperator<StatisticsOrRecord<InputT, K>> shuffleStream =
+                    input.transform(
+                                    "Collect Statistics",
+                                    statisticsOrRecordTypeInformation,
+                                    new DataStatisticsOperatorFactory<>(
+                                            toFlussRowType(tableRowType),
+                                            keyExtractor,
+                                            flussSerializationSchema))
+                            // Set the parallelism same as input operator to encourage
+                            // chaining
+                            .setParallelism(input.getParallelism());
+
+            return partition(
+                            shuffleStream,
+                            new StatisticsOrRecordChannelComputer<>(
+                                    toFlussRowType(tableRowType),
+                                    bucketKeys,
+                                    keyExtractor,
+                                    numBucket,
+                                    lakeFormat,
+                                    flussSerializationSchema),
+                            input.getParallelism())
+                    .flatMap(
+                            (FlatMapFunction<StatisticsOrRecord<InputT, K>, InputT>)
+                                    (statisticsOrRecord, out) -> {
+                                        if (statisticsOrRecord.isRecord()) {
+                                            out.collect(statisticsOrRecord.record());
+                                        }
+                                    })
+                    .name("Strip Statistics")
+                    .setParallelism(input.getParallelism())
+                    // we remove the slot sharing group here make all operators can be
+                    // co-located in the same TaskManager slot
+                    .returns(input.getType());
         }
 
         private DataStream<InputT> bucketShuffle(DataStream<InputT> input) {
@@ -372,6 +404,9 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                                             flussSerializationSchema),
                                     input.getParallelism());
                     break;
+                case RANGE_DYNAMIC:
+                    throw new UnsupportedOperationException(
+                            "RANGE_DYNAMIC is only supported for log tables.");
                 default:
                     throw new UnsupportedOperationException(
                             String.format(

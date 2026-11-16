@@ -51,7 +51,7 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  * <p>NOTE: This class is inspired from Iceberg project.
  */
 @Internal
-class DataStatisticsCoordinator implements OperatorCoordinator {
+class DataStatisticsCoordinator<K> implements OperatorCoordinator {
     private static final Logger LOG = LoggerFactory.getLogger(DataStatisticsCoordinator.class);
 
     private final String operatorName;
@@ -59,12 +59,15 @@ class DataStatisticsCoordinator implements OperatorCoordinator {
     private final ExecutorService coordinatorExecutor;
     private final SubtaskGateways subtaskGateways;
     private final CoordinatorExecutorThreadFactory coordinatorThreadFactory;
-    private final TypeSerializer<DataStatistics> statisticsSerializer;
+    private final DataStatisticsSerializer<K> statisticsSerializer;
 
     private transient boolean started;
-    private transient AggregatedStatisticsTracker aggregatedStatisticsTracker;
+    private transient AggregatedStatisticsTracker<K> aggregatedStatisticsTracker;
 
-    DataStatisticsCoordinator(String operatorName, OperatorCoordinator.Context context) {
+    DataStatisticsCoordinator(
+            String operatorName,
+            OperatorCoordinator.Context context,
+            TypeSerializer<K> keySerializer) {
         this.operatorName = operatorName;
         this.context = context;
         this.coordinatorThreadFactory =
@@ -73,7 +76,7 @@ class DataStatisticsCoordinator implements OperatorCoordinator {
                         context.getUserCodeClassloader());
         this.coordinatorExecutor = Executors.newSingleThreadExecutor(coordinatorThreadFactory);
         this.subtaskGateways = new SubtaskGateways(operatorName, context.currentParallelism());
-        this.statisticsSerializer = new DataStatisticsSerializer();
+        this.statisticsSerializer = new DataStatisticsSerializer<>(keySerializer);
     }
 
     @Override
@@ -83,7 +86,10 @@ class DataStatisticsCoordinator implements OperatorCoordinator {
 
         // statistics are restored already in resetToCheckpoint() before start() called
         this.aggregatedStatisticsTracker =
-                new AggregatedStatisticsTracker(operatorName, context.currentParallelism());
+                new AggregatedStatisticsTracker<>(
+                        operatorName,
+                        context.currentParallelism(),
+                        statisticsSerializer.getKeySerializer());
     }
 
     @Override
@@ -221,7 +227,7 @@ class DataStatisticsCoordinator implements OperatorCoordinator {
     }
 
     private void handleDataStatisticRequest(int subtask, StatisticsEvent event) {
-        DataStatistics maybeCompletedStatistics =
+        DataStatistics<K> maybeCompletedStatistics =
                 aggregatedStatisticsTracker.updateAndCheckCompletion(subtask, event);
         if (maybeCompletedStatistics != null) {
             if (maybeCompletedStatistics.isEmpty()) {
@@ -237,11 +243,11 @@ class DataStatisticsCoordinator implements OperatorCoordinator {
         }
     }
 
-    private void sendGlobalStatisticsToSubtasks(DataStatistics statistics, long checkpointId) {
+    private void sendGlobalStatisticsToSubtasks(DataStatistics<K> statistics, long checkpointId) {
         LOG.info(
-                "Broadcast latest global statistics from checkpoint {} to all subtasks with statistics {}",
+                "Broadcast latest global statistics from checkpoint {} with {} distinct keys",
                 checkpointId,
-                statistics);
+                statistics.result().size());
         // applyImmediately is set to false so that operator subtasks can
         // apply the change at checkpoint boundary
         StatisticsEvent statisticsEvent =

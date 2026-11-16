@@ -54,6 +54,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -245,6 +246,11 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                             "PARTITION_DYNAMIC is only supported for partitioned tables");
             return;
         }
+        if (distributionMode == DistributionMode.RANGE_DYNAMIC) {
+            assertThatThrownBy(() -> tEnv.executeSql(insertSql))
+                    .hasStackTraceContaining("RANGE_DYNAMIC requires");
+            return;
+        }
         String insertPlan = tEnv.explainSql(insertSql, ExplainDetail.JSON_EXECUTION_PLAN);
         if (distributionMode == DistributionMode.BUCKET) {
             assertThat(insertPlan).contains("\"ship_strategy\" : \"BUCKET\"");
@@ -291,6 +297,37 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                     prevIndex = index;
                 }
             }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void testRangeDynamicAppend(boolean partitioned, boolean explicitColumns) throws Exception {
+        String columnsOption =
+                explicitColumns
+                        ? "'sink.range-distribution.columns' = 'region,device_id'"
+                        : "'table.statistics.columns' = 'region,device_id'";
+        tEnv.executeSql(
+                "CREATE TABLE sink_test (dt STRING, region STRING, device_id INT) "
+                        + (partitioned ? "PARTITIONED BY (dt) " : "")
+                        + "WITH ('bucket.num' = '3', 'sink.distribution-mode' = 'RANGE_DYNAMIC', "
+                        + columnsOption
+                        + ")");
+        String insertSql =
+                "INSERT INTO sink_test VALUES "
+                        + "('p1','us',10), ('p1','us',2), ('p1','eu',CAST(NULL AS INT)), ('p2','us',10)";
+        assertThat(tEnv.explainSql(insertSql, ExplainDetail.JSON_EXECUTION_PLAN))
+                .contains("\"ship_strategy\" : \"RANGE_DYNAMIC\"");
+        tEnv.executeSql(insertSql).await();
+        try (CloseableIterator<Row> rows = tEnv.executeSql("SELECT * FROM sink_test").collect()) {
+            assertResultsIgnoreOrder(
+                    rows,
+                    Arrays.asList(
+                            "+I[p1, us, 10]",
+                            "+I[p1, us, 2]",
+                            "+I[p1, eu, null]",
+                            "+I[p2, us, 10]"),
+                    true);
         }
     }
 
@@ -401,7 +438,8 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
         }
 
         String insertPlan = tEnv.explainSql(insertSql, ExplainDetail.JSON_EXECUTION_PLAN);
-        if (distributionMode == DistributionMode.PARTITION_DYNAMIC) {
+        if (distributionMode == DistributionMode.PARTITION_DYNAMIC
+                || distributionMode == DistributionMode.RANGE_DYNAMIC) {
             assertThat(insertPlan)
                     .contains(String.format("\"ship_strategy\" : \"%s\"", distributionMode.name()));
         } else {
@@ -454,6 +492,11 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
             assertThatThrownBy(() -> tEnv.explainSql(insertSql, ExplainDetail.JSON_EXECUTION_PLAN))
                     .hasMessageContaining(
                             "Unsupported distribution mode: PARTITION_DYNAMIC for primary key table");
+            return;
+        }
+        if (distributionMode == DistributionMode.RANGE_DYNAMIC) {
+            assertThatThrownBy(() -> tEnv.explainSql(insertSql, ExplainDetail.JSON_EXECUTION_PLAN))
+                    .hasStackTraceContaining("RANGE_DYNAMIC is only supported for log tables");
             return;
         }
 

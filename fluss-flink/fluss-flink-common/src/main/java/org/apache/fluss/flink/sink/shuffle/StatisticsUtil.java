@@ -29,12 +29,13 @@ class StatisticsUtil {
 
     private StatisticsUtil() {}
 
-    static DataStatistics createDataStatistics() {
-        return new DataStatistics();
+    static <K> DataStatistics<K> createDataStatistics() {
+        return new DataStatistics<>();
     }
 
-    static byte[] serializeDataStatistics(
-            DataStatistics dataStatistics, TypeSerializer<DataStatistics> statisticsSerializer) {
+    static <K> byte[] serializeDataStatistics(
+            DataStatistics<K> dataStatistics,
+            TypeSerializer<DataStatistics<K>> statisticsSerializer) {
         DataOutputSerializer out = new DataOutputSerializer(64);
         try {
             statisticsSerializer.serialize(dataStatistics, out);
@@ -44,8 +45,8 @@ class StatisticsUtil {
         }
     }
 
-    static DataStatistics deserializeDataStatistics(
-            byte[] bytes, TypeSerializer<DataStatistics> statisticsSerializer) {
+    static <K> DataStatistics<K> deserializeDataStatistics(
+            byte[] bytes, TypeSerializer<DataStatistics<K>> statisticsSerializer) {
         DataInputDeserializer input = new DataInputDeserializer(bytes, 0, bytes.length);
         try {
             return statisticsSerializer.deserialize(input);
