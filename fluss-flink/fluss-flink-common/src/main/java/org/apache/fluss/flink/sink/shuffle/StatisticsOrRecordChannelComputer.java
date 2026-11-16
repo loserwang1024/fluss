@@ -40,6 +40,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -57,6 +58,9 @@ public class StatisticsOrRecordChannelComputer<InputT, K>
         implements ChannelComputer<StatisticsOrRecord<InputT, K>> {
     private static final Logger LOG =
             LoggerFactory.getLogger(StatisticsOrRecordChannelComputer.class);
+
+    private static final double RANGE_LOAD_FACTOR = 1.25;
+    private static final int RANGE_LOAD_DECAY_RECORDS_PER_CHANNEL = 32;
 
     private final @Nullable DataLakeFormat lakeFormat;
     private final RowType flussRowType;
@@ -95,7 +99,8 @@ public class StatisticsOrRecordChannelComputer<InputT, K>
         this.bucketingFunction = BucketingFunction.of(lakeFormat);
         this.bucketKeyEncoder = KeyEncoder.ofBucketKeyEncoder(flussRowType, bucketKeys, lakeFormat);
         try {
-            this.serializationSchema.open(new SerializerInitContextImpl(flussRowType, false));
+            this.serializationSchema.open(
+                    new SerializerInitContextImpl(flussRowType, keyExtractor.isRange()));
         } catch (Exception e) {
             throw new FlussRuntimeException(e);
         }
@@ -122,7 +127,7 @@ public class StatisticsOrRecordChannelComputer<InputT, K>
                 RowWithOp rowWithOp = serializationSchema.serialize(wrapper.record());
                 InternalRow row = rowWithOp.getRow();
                 K key = keyExtractor.getKey(row);
-                return delegatePartitioner.select(key, row, downstreamNumChannels);
+                return delegatePartitioner.select(key, rowWithOp, downstreamNumChannels);
             }
         } catch (Exception e) {
             throw new FlussRuntimeException(
@@ -266,6 +271,7 @@ public class StatisticsOrRecordChannelComputer<InputT, K>
     private class MapPartitioner {
 
         private final Map<K, PartitionAssignment> assignments;
+        @Nullable private final RangeRouting rangeRouting;
 
         public MapPartitioner() {
             this(new HashMap<>());
@@ -273,19 +279,15 @@ public class StatisticsOrRecordChannelComputer<InputT, K>
 
         public MapPartitioner(Map<K, PartitionAssignment> assignments) {
             this.assignments = assignments;
+            this.rangeRouting = keyExtractor.isRange() ? new RangeRouting(assignments) : null;
         }
 
-        int select(K key, InternalRow row, int numChannels) {
+        int select(K key, RowWithOp rowWithOp, int numChannels) {
             PartitionAssignment keyAssignment = assignments.get(key);
+            if (rangeRouting != null) {
+                return rangeRouting.select(key, rowWithOp, keyAssignment);
+            }
             if (keyAssignment == null) {
-                if (keyExtractor.isRange()) {
-                    // Balance unseen keys until their weights are learned. Routing by old range
-                    // boundaries would concentrate continuously increasing keys on one subtask.
-                    return (int)
-                            Math.floorMod(
-                                    roundRobinCounter(numChannels).getAndIncrement(),
-                                    (long) numChannels);
-                }
                 int defaultSubtaskCount = Math.min(bucketNum, numChannels);
                 LOG.debug(
                         "Encountered new partition: {}.  choose {} subtasks for it.",
@@ -312,7 +314,109 @@ public class StatisticsOrRecordChannelComputer<InputT, K>
                 assignments.put(key, keyAssignment);
             }
 
-            return keyAssignment.select(row);
+            return keyAssignment.select(rowWithOp.getRow());
+        }
+    }
+
+    /** Local traffic protection for unknown range keys, independent of checkpoint statistics. */
+    private class RangeRouting {
+        private final NavigableMap<K, PartitionAssignment> orderedAssignments;
+        private final long[] sentWeights = new long[downstreamNumChannels];
+        private long totalSentWeight;
+        private long recordsSinceDecay;
+        private long neighborCounter;
+
+        RangeRouting(Map<K, PartitionAssignment> assignments) {
+            orderedAssignments = new TreeMap<>(keyExtractor.comparator());
+            orderedAssignments.putAll(assignments);
+            neighborCounter = roundRobinCounter(downstreamNumChannels).get();
+        }
+
+        int select(K key, RowWithOp row, @Nullable PartitionAssignment assignment) {
+            int channel;
+            if (assignment != null) {
+                channel = assignment.select(row.getRow());
+            } else if (orderedAssignments.isEmpty()) {
+                // Keep cold starts strictly round-robin, even for differently sized records.
+                channel = nextGlobalChannel();
+            } else {
+                channel = selectUnknown(key);
+            }
+
+            Long estimatedSize = row.getEstimatedSizeInBytes();
+            long weight = estimatedSize == null ? 1 : Math.max(1L, estimatedSize);
+            sentWeights[channel] += weight;
+            totalSentWeight += weight;
+            if (++recordsSinceDecay
+                    >= (long) RANGE_LOAD_DECAY_RECORDS_PER_CHANNEL * downstreamNumChannels) {
+                totalSentWeight = 0;
+                for (int i = 0; i < sentWeights.length; i++) {
+                    sentWeights[i] /= 2;
+                    totalSentWeight += sentWeights[i];
+                }
+                recordsSinceDecay = 0;
+            }
+            return channel;
+        }
+
+        private int selectUnknown(K key) {
+            WeightedRandomAssignment lower = neighbor(key, orderedAssignments.lowerKey(key));
+            WeightedRandomAssignment higher = neighbor(key, orderedAssignments.higherKey(key));
+            int first = downstreamNumChannels;
+            int last = -1;
+            if (lower != null) {
+                first = lower.assignedSubtasks.get(0);
+                last = lower.assignedSubtasks.get(lower.assignedSubtasks.size() - 1);
+            }
+            if (higher != null) {
+                first = Math.min(first, higher.assignedSubtasks.get(0));
+                last =
+                        Math.max(
+                                last,
+                                higher.assignedSubtasks.get(higher.assignedSubtasks.size() - 1));
+            }
+            // Ordered weighted packing assigns contiguous task intervals. Adjacent keys' intervals
+            // touch or overlap, so their union needs neither a set nor a per-unknown-key cache.
+            double budget = RANGE_LOAD_FACTOR * totalSentWeight / downstreamNumChannels;
+            int channel = selectWithinBudget(first, last, budget);
+            // Keep global rotation independent of neighbor attempts, otherwise repeatedly trying
+            // an overloaded neighbor can skip the same global tasks on every fallback.
+            for (int i = 0; channel < 0 && i < downstreamNumChannels; i++) {
+                int candidate = nextGlobalChannel();
+                if (sentWeights[candidate] <= budget) {
+                    channel = candidate;
+                }
+            }
+            // With a budget above the mean, at least one task is eligible globally.
+            checkState(channel >= 0, "No range shuffle channel within the load budget.");
+            return channel;
+        }
+
+        @Nullable
+        private WeightedRandomAssignment neighbor(K key, @Nullable K neighborKey) {
+            if (neighborKey == null || !keyExtractor.samePartition(key, neighborKey)) {
+                return null;
+            }
+            // RANGE_DYNAMIC always uses weighted random assignment, even with bucket keys.
+            return (WeightedRandomAssignment) orderedAssignments.get(neighborKey);
+        }
+
+        private int selectWithinBudget(int first, int last, double budget) {
+            for (int i = first; i <= last; i++) {
+                int channel =
+                        first + (int) Math.floorMod(neighborCounter++, (long) last - first + 1);
+                if (sentWeights[channel] <= budget) {
+                    return channel;
+                }
+            }
+            return -1;
+        }
+
+        private int nextGlobalChannel() {
+            return (int)
+                    Math.floorMod(
+                            roundRobinCounter(downstreamNumChannels).getAndIncrement(),
+                            (long) downstreamNumChannels);
         }
     }
 

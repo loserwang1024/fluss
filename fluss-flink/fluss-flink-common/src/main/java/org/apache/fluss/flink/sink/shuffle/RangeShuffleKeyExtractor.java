@@ -61,12 +61,15 @@ public class RangeShuffleKeyExtractor implements ShuffleKeyExtractor<Row>, Compa
     private static final long serialVersionUID = 1L;
 
     private final List<String> columns;
+    private final int partitionColumnCount;
     private final DataType[] types;
     private final int[] indexes;
     private transient InternalRow.FieldGetter[] getters;
 
-    private RangeShuffleKeyExtractor(RowType rowType, List<String> columns) {
+    private RangeShuffleKeyExtractor(
+            RowType rowType, List<String> columns, int partitionColumnCount) {
         this.columns = Collections.unmodifiableList(new ArrayList<>(columns));
+        this.partitionColumnCount = partitionColumnCount;
         this.types = new DataType[columns.size()];
         this.indexes = new int[columns.size()];
         for (int i = 0; i < columns.size(); i++) {
@@ -114,7 +117,8 @@ public class RangeShuffleKeyExtractor implements ShuffleKeyExtractor<Row>, Compa
                 !keys.isEmpty(),
                 "RANGE_DYNAMIC requires partition columns, table.statistics.columns, "
                         + "or explicit sink.range-distribution.columns.");
-        return new RangeShuffleKeyExtractor(rowType, new ArrayList<>(keys));
+        return new RangeShuffleKeyExtractor(
+                rowType, new ArrayList<>(keys), partitionColumns.size());
     }
 
     /** Returns the resolved key columns, including the partition prefix. */
@@ -168,9 +172,18 @@ public class RangeShuffleKeyExtractor implements ShuffleKeyExtractor<Row>, Compa
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public int compare(Row left, Row right) {
-        for (int i = 0; i < types.length; i++) {
+        return compare(left, right, types.length);
+    }
+
+    @Override
+    public boolean samePartition(Row left, Row right) {
+        return compare(left, right, partitionColumnCount) == 0;
+    }
+
+    @SuppressWarnings("unchecked")
+    private int compare(Row left, Row right, int fieldCount) {
+        for (int i = 0; i < fieldCount; i++) {
             Object a = left.getField(i);
             Object b = right.getField(i);
             if (a == null || b == null) {

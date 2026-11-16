@@ -47,4 +47,9 @@ public interface ShuffleKeyExtractor<K> extends Serializable {
     default boolean isRange() {
         return comparator() != null;
     }
+
+    /** Whether two range keys belong to the same physical partition. */
+    default boolean samePartition(K left, K right) {
+        return true;
+    }
 }

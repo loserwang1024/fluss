@@ -84,6 +84,21 @@ class StatisticsOrRecordChannelComputerTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
+    void testUnknownPartitionKeepsFallbackAfterStatistics(boolean hasBucketKeys) {
+        StatisticsOrRecordChannelComputer<RowData, String> cold =
+                channelComputer(hasBucketKeys, 3, 8);
+        StatisticsOrRecordChannelComputer<RowData, String> learned =
+                channelComputer(hasBucketKeys, 3, 8);
+        learned.channel(
+                fromStatistics(new DataStatistics<>(Collections.singletonMap("known", 10000L))));
+        for (int i = 0; i < 1000; i++) {
+            GenericRowData row = GenericRowData.of(i, StringData.fromString("unknown"));
+            assertThat(learned.channel(fromRecord(row))).isEqualTo(cold.channel(fromRecord(row)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     void testShuffleSingleTableWithSingleStatistics(boolean hasBucketKeys) {
         int bucketNum = 3;
         int downstreamParallelism = 8;
